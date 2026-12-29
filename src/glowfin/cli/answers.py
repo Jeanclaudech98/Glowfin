@@ -515,6 +515,7 @@ def guide(
 
     from glowfin.api.engine import answer_events
 
+    _common.prepare_outputs(out)
     state = _Engine().get()
     record = _common.resolve_repo(repo, state.metadata, index=index_offer(state))
     _check_ready(record)
@@ -687,6 +688,7 @@ def eval_ratings(
     if export is not None and export.suffix.lower() != ".json":
         err.print("[red]Export to a .json file.[/red]")
         raise typer.Exit(2)
+    _common.prepare_outputs(export)
     state = _Engine().get()
     record = _common.resolve_repo(repo, state.metadata, index=index_offer(state))
     _check_ready(record)
