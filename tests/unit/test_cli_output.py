@@ -69,7 +69,12 @@ def work(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 
     symbols = tmp_path / "symbols.db"
     symbols.touch()
-    drawing = SimpleNamespace(title="Modules", notes=[], to_mermaid=lambda link: "flowchart TD\n")
+    drawing = SimpleNamespace(
+        title="Modules",
+        notes=[],
+        to_mermaid=lambda link: "flowchart TD\n",
+        to_dict=lambda link: {},
+    )
     config = SimpleNamespace(data_dir=tmp_path)
     monkeypatch.setattr("glowfin.config.get_config", lambda: config)
     monkeypatch.setattr("glowfin.storage.paths.symbols_db_path", lambda *args: symbols)
@@ -84,7 +89,8 @@ def work(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     monkeypatch.setattr(explore_cli, "_permalinks", lambda repo: None)
 
     async def tour_events(*args: Any, **kwargs: Any) -> AsyncIterator[dict[str, str]]:
-        yield engine.sse("tour", {"codetour": {"title": "routing"}, "markdown": "# Tour\n"})
+        tour = {"codetour": {"title": "routing"}, "markdown": "# Tour\n"}
+        yield engine.sse("tour", {**tour, "overview": "", "steps": []})
 
     monkeypatch.setattr(tours, "tour_events", tour_events)
 
@@ -134,6 +140,77 @@ def test_missing_parents_are_created_before_the_work(
     assert work.calls
     assert out.read_text(encoding="utf-8")
     assert "Wrote" in result.stderr
+
+
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A home folder, with the current folder elsewhere so a literal ``~`` would show up there."""
+    folder, current = tmp_path / "home", tmp_path / "current"
+    folder.mkdir()
+    current.mkdir()
+    monkeypatch.setenv("HOME", str(folder))
+    monkeypatch.setenv("USERPROFILE", str(folder))  # Windows
+    monkeypatch.chdir(current)
+    return folder
+
+
+@pytest.mark.parametrize(("command", "option", "name"), COMMANDS)
+def test_a_tilde_means_the_home_folder(
+    work: SimpleNamespace, home: Path, command: list[str], option: str, name: str
+) -> None:
+    out = home / "reports" / name
+    work.folders.append(out.parent)
+
+    # Shells leave the ~ in --out=~/file as it is.
+    result = _run(*command, f"{option}=~/reports/{name}")
+
+    assert result.exit_code == 0, result.output
+    assert out.read_text(encoding="utf-8")
+    assert list(Path.cwd().iterdir()) == []
+
+
+@pytest.mark.parametrize(("command", "option", "name"), COMMANDS)
+def test_an_unknown_home_folder_stops_before_the_work(
+    work: SimpleNamespace, home: Path, command: list[str], option: str, name: str
+) -> None:
+    result = _run(*command, f"{option}=~glowfin-no-such-user/{name}")
+
+    _assert_clean_failure(result, work)
+    assert f"Can't write ~glowfin-no-such-user/{name}" in result.stderr
+    assert "home folder" in result.stderr
+    assert list(Path.cwd().iterdir()) == []
+
+
+@pytest.mark.parametrize(("command", "option", "name"), COMMANDS[1:4])
+def test_json_ignores_the_output_path(
+    work: SimpleNamespace, home: Path, command: list[str], option: str, name: str
+) -> None:
+    for folder in ("~", "~glowfin-no-such-user"):
+        result = _run(*command, "--json", f"{option}={folder}/reports/{name}")
+
+        assert result.exit_code == 0, result.output
+        json.loads(result.stdout)
+        assert list(home.iterdir()) == []
+        assert list(Path.cwd().iterdir()) == []
+
+
+def test_drift_expands_every_output(work: SimpleNamespace, home: Path) -> None:
+    result = _run("drift", "--no-llm", "--out=~/a/d.json", "--out=d.md", "--out=~/b/d.sarif")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads((home / "a" / "d.json").read_text(encoding="utf-8"))["findings"] == []
+    assert json.loads((home / "b" / "d.sarif").read_text(encoding="utf-8"))["version"] == "2.1.0"
+    assert [path.name for path in Path.cwd().iterdir()] == ["d.md"]
+
+
+def test_drift_expands_outputs_before_comparing_them(work: SimpleNamespace, home: Path) -> None:
+    nested = home / "report.json" / "other.md"
+
+    result = _run("drift", "--no-llm", "--out=~/report.json", "--out", str(nested))
+
+    _assert_clean_failure(result, work)
+    assert "is also an output file, not a folder" in result.stderr
+    assert list(home.iterdir()) == []
 
 
 @pytest.mark.parametrize("folder", ["blocked", "blocked/nested"])

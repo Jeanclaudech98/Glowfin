@@ -104,7 +104,7 @@ def drift(
         err.print("[red]--fix-confidence must be high or medium.[/red]")
         raise typer.Exit(2)
     accepted = _baseline_fingerprints(baseline) if baseline is not None else None
-    _common.prepare_outputs(*(out or []))
+    outs = _common.prepare_outputs(*(out or []))
     settings = _drift_settings()
     min_confidence = min_confidence or settings.min_confidence
     fail_on = fail_on or settings.fail_on
@@ -127,7 +127,7 @@ def drift(
         reporter = reporter.without(known)
     if accepted is not None:
         reporter = reporter.without(accepted)
-    _write_drift(reporter, fmt, out or [])
+    _write_drift(reporter, fmt, outs)
     if fix:
         _fix_docs(root, reporter, fix_confidence)
     if ci or settings.ci_mode:
