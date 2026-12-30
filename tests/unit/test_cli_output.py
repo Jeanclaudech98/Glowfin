@@ -176,7 +176,7 @@ def test_an_unknown_home_folder_stops_before_the_work(
     result = _run(*command, f"{option}=~glowfin-no-such-user/{name}")
 
     _assert_clean_failure(result, work)
-    assert f"Can't write ~glowfin-no-such-user/{name}" in result.stderr
+    assert f"Can't write {Path('~glowfin-no-such-user') / name}" in result.stderr
     assert "home folder" in result.stderr
     assert list(Path.cwd().iterdir()) == []
 
