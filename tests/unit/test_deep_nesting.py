@@ -56,6 +56,22 @@ def test_a_string_built_from_a_thousand_parts(path: str, language: str, template
     assert "after" in lines[after.start_line - 1]
 
 
+def test_perl_package_scope_survives_a_deep_expression() -> None:
+    expression = _parts(1_000).replace("last()", "finish()")  # last is a Perl keyword
+    source = (
+        "package Outer;\n"
+        "{ package Inner;\n"
+        f"my $value = {expression};\n"
+        "sub inside {} }\n"
+        "sub outside {}\n"
+    )
+    parsed = _parse("Outer.pm", source, "perl")
+    parents = {d.name: d.parent for d in parsed.walk()}
+    assert parents["inside"] == "Inner"
+    assert parents["outside"] == "Outer"
+    assert [r.name for r in parsed.references] == ["first", "finish"]
+
+
 @pytest.mark.parametrize(
     ("path", "language", "head"),
     [("a.c", "c", "void f(int x) {"), ("a.ts", "typescript", "function f(x: number) {")],

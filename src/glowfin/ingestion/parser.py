@@ -53,6 +53,7 @@ _GRAMMAR_MODULES: dict[str, tuple[str, str]] = {
     "ocaml": ("tree_sitter_ocaml", "language_ocaml"),
     "ocaml_interface": ("tree_sitter_ocaml", "language_ocaml_interface"),
     "dart": ("tree_sitter_dart", "language"),
+    "perl": ("tree_sitter_perl", "language"),
     "lua": ("tree_sitter_lua", "language"),
     "solidity": ("tree_sitter_solidity", "language"),
 }
@@ -83,7 +84,8 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
     "go": {
         "function_declaration": "function",
         "method_declaration": "method",
-        "type_declaration": "type",
+        "type_spec": "type",
+        "type_alias": "type",
     },
     "javascript": _JS_DEFINITIONS,
     "typescript": _JS_DEFINITIONS,
@@ -195,6 +197,12 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
         "constant_constructor_signature": "constructor",
         "redirecting_factory_constructor_signature": "constructor",
     },
+    "perl": {
+        "package_statement": "module",
+        "class_statement": "class",
+        "subroutine_declaration_statement": "function",
+        "method_declaration_statement": "function",
+    },
     "lua": {"function_declaration": "function"},
     "solidity": {
         "contract_declaration": "class",
@@ -243,6 +251,12 @@ _CALL_TYPES: dict[str, set[str]] = {
         "cascade_section",
         "initializer_list_entry",
         "redirection",
+    },
+    "perl": {
+        "function_call_expression",
+        "method_call_expression",
+        "func1op_call_expression",
+        "ambiguous_function_call_expression",  # `helper $x;` — a call without parentheses
     },
     "lua": {"function_call"},
     "solidity": {"call_expression", "emit_statement", "revert_statement", "modifier_invocation"},
@@ -379,6 +393,7 @@ class _Extractor:
         self.call_types = _CALL_TYPES.get(grammar, set())
         self.references: list[Reference] = []
         self.imports: list[Import] = []
+        self._current_package = ""  # Perl: the last `package Name;` statement seen
 
     def run(self, root: Node) -> ParsedFile:
         self.root = root
@@ -456,12 +471,14 @@ class _Extractor:
         top: list[Definition] = []
         # Per node being walked: its named children, the next one to visit, the definition around
         # them, and the list that takes the definitions found there.
-        stack: list[tuple[Node, list[Node], int, Definition | None, list[Definition]]] = [
-            (root, root.named_children, 0, None, top)
+        # In Perl, restore the package active on entry when leaving each block.
+        stack: list[tuple[Node, list[Node], int, Definition | None, list[Definition], str]] = [
+            (root, root.named_children, 0, None, top, self._current_package)
         ]
         while stack:
-            node, children, i, parent, found = stack.pop()
+            node, children, i, parent, found, package = stack.pop()
             if i == len(children):
+                self._current_package = package
                 continue
             child = children[i]
             after = i + 1
@@ -471,8 +488,8 @@ class _Extractor:
                     self._reference(child)
                 elif self._is_import(child):
                     self._import(child)
-                stack.append((node, children, after, parent, found))
-                stack.append((child, child.named_children, 0, parent, found))
+                stack.append((node, children, after, parent, found, package))
+                stack.append((child, child.named_children, 0, parent, found, self._current_package))
                 continue
             definition, body = match
             found.append(definition)
@@ -492,9 +509,11 @@ class _Extractor:
                     inside.append((children[after], definition.children))
                     definition.end_line = children[after].end_point[0] + 1
                     after += 1
-            stack.append((node, children, after, parent, found))
+            stack.append((node, children, after, parent, found, package))
             for part, into in reversed(inside):  # the last one pushed is walked first
-                stack.append((part, part.named_children, 0, definition, into))
+                stack.append(
+                    (part, part.named_children, 0, definition, into, self._current_package)
+                )
         return top
 
     def _dart_metadata(self, node: Node, definition: Definition) -> None:
@@ -553,9 +572,58 @@ class _Extractor:
                 for c in node.named_children
             ):
                 kind = "constructor"
-        definition = self._make(node, node, name or "<anonymous>", kind, parent)
+        definition_node = node
+        if (
+            self.grammar == "go"
+            and node.type in {"type_spec", "type_alias"}
+            and node.parent is not None
+            and node.parent.type == "type_declaration"
+        ):
+            type_specs = [
+                child
+                for child in node.parent.named_children
+                if child.type in {"type_spec", "type_alias"}
+            ]
+
+            if len(type_specs) == 1:
+                definition_node = node.parent
+        definition = self._make(
+            definition_node,
+            node,
+            name or "<anonymous>",
+            kind,
+            parent,
+        )
+
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
+        if self.grammar == "perl" and node.type in {"package_statement", "class_statement"}:
+            # One separator everywhere: `Zoo::Dog` here, `Zoo.Dog` in a call qualifier.
+            # Stored as name `Dog` in parent `Zoo`, so `Zoo::Dog` is searchable.
+            full = definition.name.replace("::", ".")
+            if node.type == "package_statement" and not any(
+                c.type == "block" for c in node.named_children
+            ):
+                # `package Foo;` applies to the subs that follow it in the file; the
+                # block form (`package Foo { ... }`) holds its subs as children instead.
+                self._current_package = full
+            if "." in full:
+                prefix, _, last = full.rpartition(".")
+                definition.name = last
+                definition.parent = f"{definition.parent}.{prefix}" if definition.parent else prefix
+            else:
+                definition.name = full
+        elif self.grammar == "perl" and node.type in {
+            "subroutine_declaration_statement",
+            "method_declaration_statement",
+        }:
+            qualified = definition.name.split("::")
+            if len(qualified) > 1:  # `sub Zoo::Dog::greet { ... }`
+                definition.name = qualified[-1]
+                owner = ".".join(qualified[:-1])
+                definition.parent = f"{definition.parent}.{owner}" if definition.parent else owner
+            elif parent is None and self._current_package:
+                definition.parent = self._current_package  # a sub in the file's current package
         return definition, node
 
     def _ocaml_definition(
@@ -1050,7 +1118,12 @@ class _Extractor:
                 ):
                     qualifier = self._text(inner_receiver)
             return name, _WS_RE.sub("", qualifier)[:80]
-        if callee is call:  # name/object stored as fields on the call (Java, PHP, Ruby)
+        if call.type == "method_call_expression" and self.grammar == "perl":
+            # Perl: `$obj->greet(...)`, `Foo->new`. The invocant is the qualifier; symbols
+            # linking decides whether it names a known package (see storage/symbols).
+            name = self._text(call.child_by_field_name("method"))
+            qualifier = self._text(call.child_by_field_name("invocant")).replace("::", ".")
+        elif callee is call:  # name/object stored as fields on the call (Java, PHP, Ruby)
             name_node = call.child_by_field_name("name") or call.child_by_field_name("method")
             obj = (
                 call.child_by_field_name("object")
@@ -1106,7 +1179,19 @@ class _Extractor:
             path = node.child_by_field_name("path")
             alias = node.child_by_field_name("name")
             module = self._text(path).strip('"`') if path is not None else ""
-            name = self._text(alias) if alias is not None else module.rsplit("/", 1)[-1]
+
+            if alias is not None:
+                name = self._text(alias)
+            else:
+                name = module.rsplit("/", 1)[-1]
+
+                if re.fullmatch(r"v([2-9]|\d{2,})", name):
+                    parts = module.rsplit("/", 2)
+                    if len(parts) >= 2:
+                        name = parts[-2]
+
+                name = re.sub(r"\.v\d+$", "", name)
+
             if module:
                 self.imports.append(Import(name, module))
         elif node.type == "import_declaration" and self.grammar == "java":
