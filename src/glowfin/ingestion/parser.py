@@ -359,6 +359,9 @@ _ELIXIR_IDENT_RE = re.compile(r"[A-Za-z_][\w]*[?!]?")
 _JULIA_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*!?")
 _SIGNATURE_CHARS = 240
 _DOC_CHARS = 600
+# Every definition holds the names of all those around it, so memory grows with the square of the
+# nesting. A file nested deeper than this, which only generated code is, is read as plain text.
+MAX_DEFINITION_DEPTH = 2_000
 
 
 @dataclass
@@ -374,6 +377,7 @@ class Definition:
     parent: str = ""  # qualified name of the enclosing definition, "" at the top level
     children: list[Definition] = field(default_factory=list)
     code_line: int = 0  # where the definition itself starts, below its doc comment; 0: not set
+    depth: int = 0  # how many definitions of the source file are around it
 
     @property
     def qualified_name(self) -> str:
@@ -453,6 +457,10 @@ def load_language(grammar: str) -> Language | None:
         return None
 
 
+class _NestedTooDeeplyError(Exception):
+    """Definitions are nested deeper than ``MAX_DEFINITION_DEPTH``."""
+
+
 class TreeSitterParser:
     """Parses source files into :class:`ParsedFile` objects."""
 
@@ -464,7 +472,15 @@ class TreeSitterParser:
             return ParsedFile(path, language, lines)
         source = content.encode("utf-8")
         root = Parser(ts_language).parse(source).root_node
-        return _Extractor(path, language, grammar, source, lines).run(root)
+        try:
+            return _Extractor(path, language, grammar, source, lines).run(root)
+        except _NestedTooDeeplyError:
+            logger.warning(
+                "%s has definitions nested more than %d deep, so it is read as plain text",
+                path,
+                MAX_DEFINITION_DEPTH,
+            )
+            return ParsedFile(path, language, lines)
 
 
 class _Extractor:
@@ -594,6 +610,9 @@ class _Extractor:
                 stack.append((child, child.named_children, 0, parent, found, self._current_package))
                 continue
             definition, body = match
+            definition.depth = parent.depth + 1 if parent else 0
+            if definition.depth == MAX_DEFINITION_DEPTH:
+                raise _NestedTooDeeplyError
             found.append(definition)
             inside = [] if body is None else [(body, definition.children)]
             if self.grammar == "dart":
