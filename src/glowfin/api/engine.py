@@ -80,6 +80,27 @@ def sse(event: str, data: dict[str, Any]) -> dict[str, str]:
 
 
 @dataclass
+class IndexFeed:
+    """The events of one indexing run, for any number of clients. Each has its own queue, which
+    starts with the events sent before it joined."""
+
+    events: list[dict[str, Any]] = field(default_factory=list)
+    clients: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+        for client in self.clients:
+            client.put_nowait(event)
+
+    def join(self) -> asyncio.Queue[dict[str, Any]]:
+        client: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        for event in self.events:
+            client.put_nowait(event)
+        self.clients.append(client)
+        return client
+
+
+@dataclass
 class AppState:
     """Process-wide shared state: config, stores, and (heavy) models loaded once."""
 
@@ -91,7 +112,8 @@ class AppState:
     scorer: GroundingScorer
     llm_factory: LLMFactory
     precise_reranker: CrossEncoderReranker | None = None
-    index_queues: dict[str, asyncio.Queue[dict[str, Any]]] = field(default_factory=dict)
+    # repo id -> the events of its running indexing job.
+    index_feeds: dict[str, IndexFeed] = field(default_factory=dict)
     # repo id -> latest progress event while it is being indexed (for the repo list).
     index_progress: dict[str, dict[str, Any]] = field(default_factory=dict)
     # repo id -> (running indexing task, its stop signal); a repo stays ready while embedding.

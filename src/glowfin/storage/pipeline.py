@@ -72,6 +72,7 @@ _CHUNKER_VERSION = 5
 # Chunks embedded between writes to the vector table (and progress saves).
 _VECTOR_BATCH = 256
 _FETCH_BATCH = 500
+_INTERRUPTED = "Indexing was interrupted. Index it again."
 
 
 @dataclass
@@ -263,10 +264,24 @@ class IndexingPipeline:
                 elif previous is not None and previous.status == "ready" and not run.wrote:
                     self.metadata.update_status(repo_id, "ready")  # stopped before any change
                 else:
-                    self.metadata.update_status(
-                        repo_id, "error", error="Indexing was interrupted. Index it again."
-                    )
+                    self.metadata.update_status(repo_id, "error", error=_INTERRUPTED)
                 raise
+
+    def mark_if_interrupted(self, record: RepoRecord) -> RepoRecord:
+        """``record`` as it is now. A repository marked as being indexed while no run holds its
+        lock was left that way by a crash, so it gets the status of an interrupted run."""
+        if record.status not in ("pending", "indexing"):
+            return record
+        try:
+            with _repo_lock(self.data_dir, record.id, record.name):
+                # Read again: the run may have ended normally since ``record`` was read.
+                current = self.metadata.get_repo(record.id)
+                if current is None or current.status not in ("pending", "indexing"):
+                    return current or record
+                self.metadata.update_status(record.id, "error", error=_INTERRUPTED)
+        except IndexBusyError:
+            return record
+        return self.metadata.get_repo(record.id) or record
 
     def parse(self, walked: WalkedFile) -> ParsedFile:
         if walked.language in TEXT_LANGUAGES:

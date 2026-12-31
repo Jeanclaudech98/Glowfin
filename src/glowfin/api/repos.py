@@ -14,7 +14,7 @@ from pydantic import BaseModel, model_validator
 from sse_starlette.sse import EventSourceResponse
 
 from glowfin.api.deps import get_repo, get_state
-from glowfin.api.engine import AppState, sse
+from glowfin.api.engine import AppState, IndexFeed, sse
 from glowfin.api.security import is_safe_clone_url
 from glowfin.storage.pipeline import IndexProgress
 from glowfin.storage.snapshots import SnapshotError, checkout_ref, is_snapshot
@@ -34,11 +34,15 @@ from glowfin.utils.logger import get_logger
 logger = get_logger("api.repos")
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from glowfin.storage.metadata import RepoRecord
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 _TERMINAL = {"done", "error"}
+# Between looks at a run in another process, which sends this server no events.
+_POLL_SECONDS = 1.0
 
 
 class AddRepoRequest(BaseModel):
@@ -66,6 +70,11 @@ def repo_dict(state: AppState, record: RepoRecord) -> dict[str, Any]:
     # Also while a ready repo is still being embedded (stage "embed").
     data["progress"] = state.index_progress.get(record.id)
     return data
+
+
+def _checked(state: AppState, repo: RepoRecord) -> RepoRecord:
+    """``repo``, marked as interrupted if a crash left it "indexing" with nothing indexing it."""
+    return repo if repo.id in state.index_jobs else state.pipeline.mark_if_interrupted(repo)
 
 
 async def _resolve_source(state: AppState, req: AddRepoRequest, repo_id: str) -> tuple[str, str]:
@@ -97,11 +106,11 @@ async def _resolve_source(state: AppState, req: AddRepoRequest, repo_id: str) ->
 
 
 def _start_index(state: AppState, repo_id: str, source: str, name: str) -> None:
-    """Index in the background (one job per repo), publishing progress to the repo's queue."""
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    state.index_queues[repo_id] = queue
+    """Index in the background (one job per repo), publishing progress to the repo's feed."""
+    feed = IndexFeed()
+    state.index_feeds[repo_id] = feed
     stop = threading.Event()
-    task = asyncio.create_task(_run_index(state, repo_id, source, name, queue, stop))
+    task = asyncio.create_task(_run_index(state, repo_id, source, name, feed, stop))
     state.index_jobs[repo_id] = (task, stop)
 
 
@@ -110,7 +119,7 @@ async def _run_index(
     repo_id: str,
     source: str,
     name: str,
-    queue: asyncio.Queue[dict[str, Any]],
+    feed: IndexFeed,
     stop: threading.Event,
 ) -> None:
     loop = asyncio.get_running_loop()
@@ -123,17 +132,17 @@ async def _run_index(
             state.index_progress.pop(repo_id, None)
         else:
             state.index_progress[repo_id] = data
-        loop.call_soon_threadsafe(queue.put_nowait, data)
+        loop.call_soon_threadsafe(feed.publish, data)
 
     try:
         await asyncio.to_thread(state.pipeline.index, source, repo_id, name, on_progress, stop=stop)
-        await queue.put({"stage": "done", "message": "Indexing complete"})
+        feed.publish({"stage": "done", "message": "Indexing complete"})
     except Exception as exc:  # noqa: BLE001 - already logged + marked errored by pipeline.index()
-        await queue.put({"stage": "error", "message": str(exc)})
+        feed.publish({"stage": "error", "message": str(exc)})
     finally:
         state.index_progress.pop(repo_id, None)
-        if state.index_queues.get(repo_id) is queue:
-            del state.index_queues[repo_id]
+        if state.index_feeds.get(repo_id) is feed:
+            del state.index_feeds[repo_id]
         if state.index_jobs.get(repo_id, (None, None))[1] is stop:
             del state.index_jobs[repo_id]
 
@@ -174,14 +183,14 @@ async def add_repo(req: AddRepoRequest, state: AppState = Depends(get_state)) ->
 
 @router.get("")
 async def list_repos(state: AppState = Depends(get_state)) -> list[dict[str, Any]]:
-    return [repo_dict(state, r) for r in state.metadata.list_repos()]
+    return [repo_dict(state, _checked(state, r)) for r in state.metadata.list_repos()]
 
 
 @router.get("/{repo_id}")
 async def get_repo_details(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> dict[str, Any]:
-    return repo_dict(state, repo)
+    return repo_dict(state, _checked(state, repo))
 
 
 @router.post("/{repo_id}/reindex", status_code=status.HTTP_202_ACCEPTED)
@@ -189,6 +198,7 @@ async def reindex_repo(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> dict[str, Any]:
     """Index the repository again (only files that changed are re-read)."""
+    repo = _checked(state, repo)
     if repo.id in state.index_jobs or repo.status in ("pending", "indexing"):
         raise HTTPException(status.HTTP_409_CONFLICT, "The repository is already being indexed")
     if not Path(repo.source).is_dir():
@@ -208,7 +218,7 @@ async def delete_repo(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> None:
     await state.stop_indexing(repo.id)  # its files can't be removed while they are written
-    state.index_queues.pop(repo.id, None)
+    state.index_feeds.pop(repo.id, None)
     await asyncio.to_thread(remove_repo, state.metadata, state.data_dir, repo)
 
 
@@ -217,19 +227,12 @@ async def index_progress(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> EventSourceResponse:
     """Stream indexing progress for a repo as SSE events."""
-    # If indexing already settled, report the terminal state once instead of blocking.
-    if repo.status in {"ready", "error"} and repo.id not in state.index_queues:
-        stage = "error" if repo.status == "error" else "done"
-        message = repo.error or "Indexing complete"
+    feed = state.index_feeds.get(repo.id)
+    if feed is None:
+        return EventSourceResponse(_outcome(state, repo))
+    queue = feed.join()
 
-        async def settled() -> Any:
-            yield sse(stage, {"stage": stage, "message": message})
-
-        return EventSourceResponse(settled())
-
-    queue = state.index_queues.setdefault(repo.id, asyncio.Queue())
-
-    async def stream() -> Any:
+    async def stream() -> AsyncIterator[dict[str, str]]:
         while True:
             event = await queue.get()
             stage = event.get("stage", "progress")
@@ -238,3 +241,16 @@ async def index_progress(
                 break
 
     return EventSourceResponse(stream())
+
+
+async def _outcome(state: AppState, repo: RepoRecord) -> AsyncIterator[dict[str, str]]:
+    """How indexing ended, once it has: another process may still be at it."""
+    while (repo := _checked(state, repo)).status in ("pending", "indexing"):
+        await asyncio.sleep(_POLL_SECONDS)
+        latest = state.metadata.get_repo(repo.id)
+        if latest is None:
+            yield sse("error", {"stage": "error", "message": "The repository was removed"})
+            return
+        repo = latest
+    stage = "error" if repo.status == "error" else "done"
+    yield sse(stage, {"stage": stage, "message": repo.error or "Indexing complete"})
