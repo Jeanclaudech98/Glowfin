@@ -72,7 +72,6 @@ _CHUNKER_VERSION = 5
 # Chunks embedded between writes to the vector table (and progress saves).
 _VECTOR_BATCH = 256
 _FETCH_BATCH = 500
-_INTERRUPTED = "Indexing was interrupted. Index it again."
 
 
 @dataclass
@@ -158,12 +157,16 @@ else:
 
 
 @contextmanager
-def _repo_lock(data_dir: Path, repo_id: str, name: str) -> Iterator[None]:
+def repo_lock(data_dir: Path, repo_id: str, name: str) -> Iterator[None]:
     """One indexing run per repository at a time, across processes (server, CLI, MCP)."""
     path = data_dir / "locks" / f"{repo_id}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        if not _try_lock(handle):
+        locked = _try_lock(handle)
+        if not locked:
+            time.sleep(0.05)  # `is_indexing` holds the lock for a moment when it looks
+            locked = _try_lock(handle)
+        if not locked:
             raise IndexBusyError(
                 f"{name} is already being indexed (by glowfin serve or another glowfin index). "
                 "Wait for that run to finish."
@@ -247,7 +250,7 @@ class IndexingPipeline:
                 raise IndexStoppedError(f"Indexing {name} was stopped")
             report(event)
 
-        with _repo_lock(self.data_dir, repo_id, name):
+        with repo_lock(self.data_dir, repo_id, name):
             self.metadata.upsert_repo(repo_id, name, str(root), status="indexing")
             run = _RunState()
             try:
@@ -264,24 +267,22 @@ class IndexingPipeline:
                 elif previous is not None and previous.status == "ready" and not run.wrote:
                     self.metadata.update_status(repo_id, "ready")  # stopped before any change
                 else:
-                    self.metadata.update_status(repo_id, "error", error=_INTERRUPTED)
+                    self.metadata.update_status(
+                        repo_id, "error", error="Indexing was interrupted. Index it again."
+                    )
                 raise
 
-    def mark_if_interrupted(self, record: RepoRecord) -> RepoRecord:
-        """``record`` as it is now. A repository marked as being indexed while no run holds its
-        lock was left that way by a crash, so it gets the status of an interrupted run."""
-        if record.status not in ("pending", "indexing"):
-            return record
-        try:
-            with _repo_lock(self.data_dir, record.id, record.name):
-                # Read again: the run may have ended normally since ``record`` was read.
-                current = self.metadata.get_repo(record.id)
-                if current is None or current.status not in ("pending", "indexing"):
-                    return current or record
-                self.metadata.update_status(record.id, "error", error=_INTERRUPTED)
-        except IndexBusyError:
-            return record
-        return self.metadata.get_repo(record.id) or record
+    def is_indexing(self, repo_id: str) -> bool:
+        """Whether a run holds the repository's lock, in this process or another. A crash
+        releases the lock, but leaves the repository's status as it was."""
+        path = self.data_dir / "locks" / f"{repo_id}.lock"
+        if not path.exists():
+            return False
+        with path.open("a+b") as handle:
+            if not _try_lock(handle):
+                return True
+            _unlock(handle)
+        return False
 
     def parse(self, walked: WalkedFile) -> ParsedFile:
         if walked.language in TEXT_LANGUAGES:

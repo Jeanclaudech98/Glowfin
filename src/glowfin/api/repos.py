@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +16,7 @@ from sse_starlette.sse import EventSourceResponse
 from glowfin.api.deps import get_repo, get_state
 from glowfin.api.engine import AppState, IndexFeed, sse
 from glowfin.api.security import is_safe_clone_url
-from glowfin.storage.pipeline import IndexProgress
+from glowfin.storage.pipeline import IndexBusyError, IndexProgress, repo_lock
 from glowfin.storage.snapshots import SnapshotError, checkout_ref, is_snapshot
 from glowfin.storage.sources import (
     CloneError,
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 _TERMINAL = {"done", "error"}
+_ALREADY_INDEXING = "The repository is already being indexed"
 # Between looks at a run in another process, which sends this server no events.
 _POLL_SECONDS = 1.0
 
@@ -61,6 +62,40 @@ class AddRepoRequest(BaseModel):
         return self
 
 
+def _is_indexing(state: AppState, repo_id: str) -> bool:
+    return repo_id in state.index_jobs or state.pipeline.is_indexing(repo_id)
+
+
+def _refuse_if_indexing(state: AppState, repo_id: str) -> None:
+    if _is_indexing(state, repo_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, _ALREADY_INDEXING)
+
+
+def _mark_pending(state: AppState, repo_id: str, name: str, source: str) -> RepoRecord:
+    """Register the run about to start. Under the lock, so that it can't overwrite the status of
+    a run in another process."""
+    _refuse_if_indexing(state, repo_id)
+    try:
+        with repo_lock(state.data_dir, repo_id, name):
+            return state.metadata.upsert_repo(repo_id, name, source, status="pending")
+    except IndexBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, _ALREADY_INDEXING) from exc
+
+
+def _ended(record: RepoRecord) -> RepoRecord:
+    """``record`` when nothing is indexing it: a crash leaves it marked as being indexed."""
+    if record.status not in ("pending", "indexing"):
+        return record
+    return replace(record, status="error", error="Indexing was interrupted. Index it again.")
+
+
+def _current(state: AppState, record: RepoRecord) -> RepoRecord:
+    if record.status not in ("pending", "indexing") or _is_indexing(state, record.id):
+        return record
+    # Read again: the run may have ended normally since ``record`` was read.
+    return _ended(state.metadata.get_repo(record.id) or record)
+
+
 def repo_dict(state: AppState, record: RepoRecord) -> dict[str, Any]:
     """A repo as the API returns it: its record, where it is hosted, and indexing progress."""
     data = asdict(record)
@@ -70,11 +105,6 @@ def repo_dict(state: AppState, record: RepoRecord) -> dict[str, Any]:
     # Also while a ready repo is still being embedded (stage "embed").
     data["progress"] = state.index_progress.get(record.id)
     return data
-
-
-def _checked(state: AppState, repo: RepoRecord) -> RepoRecord:
-    """``repo``, marked as interrupted if a crash left it "indexing" with nothing indexing it."""
-    return repo if repo.id in state.index_jobs else state.pipeline.mark_if_interrupted(repo)
 
 
 async def _resolve_source(state: AppState, req: AddRepoRequest, repo_id: str) -> tuple[str, str]:
@@ -172,25 +202,24 @@ async def add_repo(req: AddRepoRequest, state: AppState = Depends(get_state)) ->
         replaced = existing.source if existing is not None else None
     if existing is not None:
         repo_id, name = existing.id, req.name or existing.name
-    if repo_id in state.index_jobs:
-        raise HTTPException(status.HTTP_409_CONFLICT, "The repository is already being indexed")
+    _refuse_if_indexing(state, repo_id)
     if replaced and replaced != source:
         remove_tree(replaced)
-    record = state.metadata.upsert_repo(repo_id, name, source, status="pending")
+    record = _mark_pending(state, repo_id, name, source)
     _start_index(state, repo_id, source, name)
     return repo_dict(state, record)
 
 
 @router.get("")
 async def list_repos(state: AppState = Depends(get_state)) -> list[dict[str, Any]]:
-    return [repo_dict(state, _checked(state, r)) for r in state.metadata.list_repos()]
+    return [repo_dict(state, _current(state, r)) for r in state.metadata.list_repos()]
 
 
 @router.get("/{repo_id}")
 async def get_repo_details(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> dict[str, Any]:
-    return repo_dict(state, _checked(state, repo))
+    return repo_dict(state, _current(state, repo))
 
 
 @router.post("/{repo_id}/reindex", status_code=status.HTTP_202_ACCEPTED)
@@ -198,9 +227,7 @@ async def reindex_repo(
     repo: RepoRecord = Depends(get_repo), state: AppState = Depends(get_state)
 ) -> dict[str, Any]:
     """Index the repository again (only files that changed are re-read)."""
-    repo = _checked(state, repo)
-    if repo.id in state.index_jobs or repo.status in ("pending", "indexing"):
-        raise HTTPException(status.HTTP_409_CONFLICT, "The repository is already being indexed")
+    _refuse_if_indexing(state, repo.id)
     if not Path(repo.source).is_dir():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{repo.source} no longer exists")
     if is_clone(repo.source, state.data_dir):
@@ -208,7 +235,7 @@ async def reindex_repo(
         problem = await asyncio.to_thread(update_clone, Path(repo.source))
         if problem:
             logger.warning("Couldn't pull the latest commits of %s: %s", repo.name, problem)
-    record = state.metadata.upsert_repo(repo.id, repo.name, repo.source, status="pending")
+    record = _mark_pending(state, repo.id, repo.name, repo.source)
     _start_index(state, repo.id, repo.source, repo.name)
     return repo_dict(state, record)
 
@@ -228,29 +255,35 @@ async def index_progress(
 ) -> EventSourceResponse:
     """Stream indexing progress for a repo as SSE events."""
     feed = state.index_feeds.get(repo.id)
-    if feed is None:
-        return EventSourceResponse(_outcome(state, repo))
-    queue = feed.join()
+    return EventSourceResponse(_follow(feed) if feed else _outcome(state, repo.id))
 
-    async def stream() -> AsyncIterator[dict[str, str]]:
-        while True:
-            event = await queue.get()
+
+async def _follow(feed: IndexFeed) -> AsyncIterator[dict[str, str]]:
+    """Every event of a run in this server, from its first."""
+    sent = 0
+    while True:
+        while sent < len(feed.events):
+            event = feed.events[sent]
+            sent += 1
             stage = event.get("stage", "progress")
             yield sse(stage if stage in _TERMINAL else "progress", event)
             if stage in _TERMINAL:
-                break
+                return
+        await feed.changed.wait()
 
-    return EventSourceResponse(stream())
 
-
-async def _outcome(state: AppState, repo: RepoRecord) -> AsyncIterator[dict[str, str]]:
-    """How indexing ended, once it has: another process may still be at it."""
-    while (repo := _checked(state, repo)).status in ("pending", "indexing"):
-        await asyncio.sleep(_POLL_SECONDS)
-        latest = state.metadata.get_repo(repo.id)
-        if latest is None:
+async def _outcome(state: AppState, repo_id: str) -> AsyncIterator[dict[str, str]]:
+    """How the last run ended, once no other process is indexing the repository."""
+    while True:
+        repo = state.metadata.get_repo(repo_id)
+        if repo is None:
             yield sse("error", {"stage": "error", "message": "The repository was removed"})
             return
-        repo = latest
-    stage = "error" if repo.status == "error" else "done"
-    yield sse(stage, {"stage": stage, "message": repo.error or "Indexing complete"})
+        # A run writes to the record when it starts, so none was going on if the lock was free
+        # and the record is still the same.
+        if not _is_indexing(state, repo_id) and state.metadata.get_repo(repo_id) == repo:
+            repo = _ended(repo)
+            stage = "error" if repo.status == "error" else "done"
+            yield sse(stage, {"stage": stage, "message": repo.error or "Indexing complete"})
+            return
+        await asyncio.sleep(_POLL_SECONDS)

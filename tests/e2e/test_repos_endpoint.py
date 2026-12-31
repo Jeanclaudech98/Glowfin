@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from glowfin.api import repos
 from glowfin.server import create_app
-from glowfin.storage.metadata import RepoStatus
-from glowfin.storage.pipeline import _repo_lock
+from glowfin.storage.metadata import RepoRecord, RepoStatus
+from glowfin.storage.pipeline import repo_lock
 from tests.e2e.conftest import (
     FakeEncoder,
     collect_sse,
@@ -143,25 +144,28 @@ async def test_a_crashed_run_is_shown_as_interrupted(tmp_path: Path) -> None:
     """The web app offers "Index again" only for a repository that isn't being indexed."""
     state = make_state(tmp_path, "unused")
     source = str(write_demo_repo(tmp_path))
+    state.metadata.upsert_repo("crashed", "demo", source, status="indexing")
     async with client_for(create_app(state=state)) as client:
-        state.metadata.upsert_repo("crashed", "demo", source, status="indexing")
-        listed = (await client.get("/api/repos")).json()[0]
-        assert listed["status"] == "error" and "interrupted" in listed["error"]
-        state.metadata.update_status("crashed", "indexing")
-        assert (await client.get("/api/repos/crashed")).json()["status"] == "error"
+        for repo in (
+            (await client.get("/api/repos")).json()[0],
+            (await client.get("/api/repos/crashed")).json(),
+        ):
+            assert repo["status"] == "error" and "interrupted" in repo["error"]
 
 
+@pytest.mark.parametrize("status", ["indexing", "ready"])  # "ready" while it is still embedding
 async def test_a_run_in_another_process_is_left_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: RepoStatus
 ) -> None:
     monkeypatch.setattr(repos, "_POLL_SECONDS", 0.01)
     state = make_state(tmp_path, "unused")
     source = str(write_demo_repo(tmp_path))
-    state.metadata.upsert_repo("busy", "demo", source, status="indexing")
+    state.metadata.upsert_repo("busy", "demo", source, status=status)
     async with client_for(create_app(state=state)) as client:
-        with _repo_lock(state.data_dir, "busy", "demo"):  # as `glowfin index` holds it
-            assert (await client.get("/api/repos")).json()[0]["status"] == "indexing"
+        with repo_lock(state.data_dir, "busy", "demo"):  # as `glowfin index` holds it
+            assert (await client.get("/api/repos")).json()[0]["status"] == status
             assert (await client.post("/api/repos/busy/reindex")).status_code == 409
+            assert (await client.post("/api/repos", json={"path": source})).status_code == 409
             following = asyncio.create_task(collect_sse(client, "GET", "/api/repos/busy/index"))
             await asyncio.sleep(0.1)
             assert not following.done()
@@ -170,11 +174,82 @@ async def test_a_run_in_another_process_is_left_alone(
         assert [name for name, _ in events] == ["done"]
 
 
-def test_a_run_that_just_ended_is_not_marked_interrupted(tmp_path: Path) -> None:
+async def test_a_run_that_starts_during_the_pull_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, "unused")
+    source = str(write_demo_repo(tmp_path))
+    state.metadata.upsert_repo("clone", "demo", source, status="ready")
+    other = repo_lock(state.data_dir, "clone", "demo")
+    monkeypatch.setattr(repos, "is_clone", lambda *_: True)
+    monkeypatch.setattr(repos, "update_clone", lambda _: other.__enter__())
+    async with client_for(create_app(state=state)) as client:
+        assert (await client.post("/api/repos/clone/reindex")).status_code == 409
+        assert (await client.get("/api/repos/clone")).json()["status"] == "ready"
+    other.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("status", ["indexing", "ready"])  # "ready" while it is still embedding
+async def test_a_run_that_starts_while_the_outcome_is_read_is_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: RepoStatus
+) -> None:
+    monkeypatch.setattr(repos, "_POLL_SECONDS", 0.01)
+    state = make_state(tmp_path, "unused")
+    state.metadata.upsert_repo("demo", "demo", str(tmp_path), status="indexing")
+    other = repo_lock(state.data_dir, "demo", "demo")
+    is_indexing, looks = state.pipeline.is_indexing, []
+
+    def look(repo_id: str) -> bool:
+        """Another process starts right after the first look, and ends after the third."""
+        looks.append(is_indexing(repo_id))
+        if len(looks) == 1:
+            other.__enter__()
+            state.metadata.update_status("demo", status)
+        elif len(looks) == 3:
+            state.metadata.update_status("demo", "ready")
+            other.__exit__(None, None, None)
+        return looks[-1]
+
+    monkeypatch.setattr(state.pipeline, "is_indexing", look)
+    async with client_for(create_app(state=state)) as client:
+        events = await asyncio.wait_for(collect_sse(client, "GET", "/api/repos/demo/index"), 10)
+    assert [name for name, _ in events] == ["done"] and looks == [False, True, True, False]
+
+
+async def test_a_new_run_is_registered_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, "unused")
+    repo_path = write_demo_repo(tmp_path)
+    upsert_repo, locked = state.metadata.upsert_repo, []
+
+    def upsert(repo_id: str, *args: Any, **kwargs: Any) -> RepoRecord:
+        locked.append(state.pipeline.is_indexing(repo_id))
+        return upsert_repo(repo_id, *args, **kwargs)
+
+    monkeypatch.setattr(state.metadata, "upsert_repo", upsert)
+    async with client_for(create_app(state=state)) as client:
+        repo_id = (await client.post("/api/repos", json={"path": str(repo_path)})).json()["id"]
+        await state.index_jobs[repo_id][0]
+        assert (await client.post(f"/api/repos/{repo_id}/reindex")).status_code == 202
+        await state.index_jobs[repo_id][0]
+    assert locked == [True, True]
+
+
+def test_a_run_that_just_ended_is_not_shown_as_interrupted(tmp_path: Path) -> None:
     state = make_state(tmp_path, "unused")
     before = state.metadata.upsert_repo("demo", "demo", str(tmp_path), status="indexing")
     state.metadata.update_status("demo", "ready")  # it ended after `before` was read
-    assert state.pipeline.mark_if_interrupted(before).status == "ready"
+    assert repos._current(state, before).status == "ready"
+
+
+def test_a_brief_look_at_the_lock_does_not_stop_a_run(tmp_path: Path) -> None:
+    """`is_indexing` has to take the lock to see whether it is free."""
+    look = repo_lock(tmp_path, "demo", "demo")
+    look.__enter__()
+    threading.Timer(0.01, look.__exit__, (None, None, None)).start()
+    with repo_lock(tmp_path, "demo", "demo"):
+        pass
 
 
 async def test_every_client_gets_all_the_events_of_a_run(tmp_path: Path) -> None:

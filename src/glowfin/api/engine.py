@@ -81,23 +81,16 @@ def sse(event: str, data: dict[str, Any]) -> dict[str, str]:
 
 @dataclass
 class IndexFeed:
-    """The events of one indexing run, for any number of clients. Each has its own queue, which
-    starts with the events sent before it joined."""
+    """The events of one indexing run. Clients read the list from the start, at their own pace,
+    and wait on ``changed`` for more."""
 
     events: list[dict[str, Any]] = field(default_factory=list)
-    clients: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def publish(self, event: dict[str, Any]) -> None:
         self.events.append(event)
-        for client in self.clients:
-            client.put_nowait(event)
-
-    def join(self) -> asyncio.Queue[dict[str, Any]]:
-        client: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        for event in self.events:
-            client.put_nowait(event)
-        self.clients.append(client)
-        return client
+        self.changed.set()
+        self.changed = asyncio.Event()
 
 
 @dataclass
