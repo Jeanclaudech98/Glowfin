@@ -202,10 +202,9 @@ async def add_repo(req: AddRepoRequest, state: AppState = Depends(get_state)) ->
         replaced = existing.source if existing is not None else None
     if existing is not None:
         repo_id, name = existing.id, req.name or existing.name
-    _refuse_if_indexing(state, repo_id)
+    record = _mark_pending(state, repo_id, name, source)
     if replaced and replaced != source:
         remove_tree(replaced)
-    record = _mark_pending(state, repo_id, name, source)
     _start_index(state, repo_id, source, name)
     return repo_dict(state, record)
 

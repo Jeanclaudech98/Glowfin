@@ -243,6 +243,18 @@ def test_a_run_that_just_ended_is_not_shown_as_interrupted(tmp_path: Path) -> No
     assert repos._current(state, before).status == "ready"
 
 
+async def test_a_lock_that_cannot_be_opened_does_not_hide_the_repositories(tmp_path: Path) -> None:
+    state = make_state(tmp_path, "unused")
+    source = str(write_demo_repo(tmp_path))
+    state.metadata.upsert_repo("demo", "demo", source, status="indexing")
+    # Opening a folder fails for every user; a file without permissions doesn't for root.
+    (state.data_dir / "locks" / "demo.lock").mkdir(parents=True)
+    async with client_for(create_app(state=state)) as client:
+        listed = await client.get("/api/repos")
+    assert listed.status_code == 200
+    assert [repo["id"] for repo in listed.json()] == ["demo"]
+
+
 def test_a_brief_look_at_the_lock_does_not_stop_a_run(tmp_path: Path) -> None:
     """`is_indexing` has to take the lock to see whether it is free."""
     look = repo_lock(tmp_path, "demo", "demo")

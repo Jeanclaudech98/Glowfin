@@ -276,12 +276,15 @@ class IndexingPipeline:
         """Whether a run holds the repository's lock, in this process or another. A crash
         releases the lock, but leaves the repository's status as it was."""
         path = self.data_dir / "locks" / f"{repo_id}.lock"
-        if not path.exists():
+        try:
+            if not path.exists():
+                return False
+            with path.open("a+b") as handle:
+                if not _try_lock(handle):
+                    return True
+                _unlock(handle)
+        except OSError:  # for example a lock file left by a run as root
             return False
-        with path.open("a+b") as handle:
-            if not _try_lock(handle):
-                return True
-            _unlock(handle)
         return False
 
     def parse(self, walked: WalkedFile) -> ParsedFile:
